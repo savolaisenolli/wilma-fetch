@@ -35,6 +35,7 @@ import sys
 import json
 import sqlite3
 import datetime as dt
+from contextlib import closing
 
 import requests
 from bs4 import BeautifulSoup
@@ -174,26 +175,28 @@ class Wilma:
         if not sid:
             sys.exit("Ei saatu SessionID:tä Wilmasta (/index_json). Tarkista WILMA_BASE.")
         # 2) lähetä tunnukset
-        self.s.post(
+        login_response = self.s.post(
             BASE + "/login",
             data={"Login": user, "Password": pw, "SESSIONID": sid,
                   "submit": "Kirjaudu sisään"},
             timeout=30,
         )
+        login_response.raise_for_status()
         # 3) varmista että istunto on auki
-        home = self.s.get(BASE + "/", timeout=30).text
-        if 'id="loginForm"' in home or "Kirjaudu sisään" in home and "Kirjaudu ulos" not in home:
-            sys.exit("Kirjautuminen epäonnistui. Tarkista tunnukset .env-tiedostossa.")
+        self.get_url(BASE + "/", authenticated=True)
 
     def get(self, role, path):
         url = "%s/!%s%s" % (BASE, role, path)
-        r = self.s.get(url, timeout=30)
-        r.raise_for_status()
-        return r.text
+        return self.get_url(url, authenticated=True)
 
-    def get_url(self, url):
+    def get_url(self, url, *, authenticated=False):
         r = self.s.get(url, timeout=30)
         r.raise_for_status()
+        if authenticated and (
+            'id="loginForm"' in r.text
+            or "Kirjaudu sisään" in r.text and "Kirjaudu ulos" not in r.text
+        ):
+            raise ValueError("Wilma palautti kirjautumissivun.")
         return r.text
 
 
@@ -206,11 +209,13 @@ def parse_messages(w, child):
       runko : /messages/<id>?format=json           -> {"messages":[{ContentHtml}]}
     Metatiedot haetaan kaikista; runko tuoreimmista MSG_LIMIT-viestistä."""
     out = []
-    try:
-        raw = w.get(child["role"], "/messages/list?startdate=%s" % MSG_START)
-        msgs = json.loads(raw).get("Messages", [])
-    except Exception:
-        return out
+    raw = w.get(child["role"], "/messages/list?startdate=%s" % MSG_START)
+    payload = json.loads(raw)
+    if not isinstance(payload, dict) or not isinstance(payload.get("Messages"), list):
+        raise ValueError("Viestilista puuttuu Wilman vastauksesta.")
+    msgs = payload["Messages"]
+    if any(not isinstance(message, dict) for message in msgs):
+        raise ValueError("Viestilistassa on virheellinen merkintä.")
     # uusin ensin (TimeStamp on ISO-muotoinen, joten merkkijonolajittelu riittää)
     msgs.sort(key=lambda m: m.get("TimeStamp", ""), reverse=True)
     limit = len(msgs) if MSG_LIMIT <= 0 else MSG_LIMIT
@@ -224,15 +229,15 @@ def parse_messages(w, child):
             "body": "",
         }
         if i < limit:
-            try:
-                dj = json.loads(w.get(child["role"], "/messages/%s?format=json" % rec["id"]))
-                dm = (dj.get("messages") or [{}])[0]
-                if dm.get("Sender"):
-                    rec["sender"] = dm["Sender"]
-                html = dm.get("ContentHtml", "") or ""
-                rec["body"] = clean(soup_of(html).get_text("\n"))[:8000]
-            except Exception as e:
-                rec["body"] = "(viestin runkoa ei saatu: %s)" % e
+            dj = json.loads(w.get(child["role"], "/messages/%s?format=json" % rec["id"]))
+            messages = dj.get("messages") if isinstance(dj, dict) else None
+            if not isinstance(messages, list) or not messages or not isinstance(messages[0], dict):
+                raise ValueError("Viesti puuttuu Wilman vastauksesta.")
+            dm = messages[0]
+            if dm.get("Sender"):
+                rec["sender"] = dm["Sender"]
+            html = dm.get("ContentHtml", "") or ""
+            rec["body"] = clean(soup_of(html).get_text("\n"))[:8000]
         out.append(rec)
     return out
 
@@ -266,29 +271,28 @@ def parse_news(w, child):
     out = []
     for nid in ids:
         rec = {"id": nid, "title": "", "date": "", "body": ""}
-        try:
-            d = soup_of(w.get(child["role"], "/news/%s" % nid))
-            main = d.find(id="main-content") or d.body
-            for sel in ("nav", "script", "style"):
-                for n in main.select(sel):
-                    n.decompose()
-            # Otsikko: ensimmäinen artikkelin h1/h2 joka ei ole sivupalkin otsikko
-            cont = None
-            for h in main.find_all(["h1", "h2"]):
-                t = clean(h.get_text(" "))
-                if t and t not in NEWS_SIDEBAR:
-                    rec["title"] = t
-                    cont = h
-                    break
-            box = (cont.find_parent(class_="panel-body") if cont else None) or main
-            rec["date"] = str(_parse_fi_date(box.get_text(" ")) or "")
-            txt = clean(box.get_text("\n"))
-            txt = re.sub(r"^\s*Tulostettava versio\s*", "", txt)
-            if rec["title"] and txt.startswith(rec["title"]):
-                txt = txt[len(rec["title"]):].strip(" -–—:")
-            rec["body"] = txt[:8000]
-        except Exception as e:
-            rec["body"] = "(tiedotetta ei saatu: %s)" % e
+        d = soup_of(w.get(child["role"], "/news/%s" % nid))
+        main = d.find(id="main-content") or d.body
+        if main is None:
+            raise ValueError("Tiedotteen sisältö puuttuu Wilman vastauksesta.")
+        for sel in ("nav", "script", "style"):
+            for n in main.select(sel):
+                n.decompose()
+        # Otsikko: ensimmäinen artikkelin h1/h2 joka ei ole sivupalkin otsikko
+        cont = None
+        for h in main.find_all(["h1", "h2"]):
+            t = clean(h.get_text(" "))
+            if t and t not in NEWS_SIDEBAR:
+                rec["title"] = t
+                cont = h
+                break
+        box = (cont.find_parent(class_="panel-body") if cont else None) or main
+        rec["date"] = str(_parse_fi_date(box.get_text(" ")) or "")
+        txt = clean(box.get_text("\n"))
+        txt = re.sub(r"^\s*Tulostettava versio\s*", "", txt)
+        if rec["title"] and txt.startswith(rec["title"]):
+            txt = txt[len(rec["title"]):].strip(" -–—:")
+        rec["body"] = txt[:8000]
         out.append(rec)
 
     # Uusin ensin; päivämäärättömät (esim. pysyvät tiedotteet) viimeiseksi.
@@ -395,10 +399,10 @@ def parse_schedule_ics(w, child, tokens):
     info = tokens.get(child["key"])
     if not info or not info.get("ics"):
         return []
-    try:
-        ics = w.get_url(info["ics"])
-    except Exception:
-        return []
+    ics = w.get_url(info["ics"])
+    lines = ics.strip().splitlines()
+    if not lines or lines[0].strip() != "BEGIN:VCALENDAR" or lines[-1].strip() != "END:VCALENDAR":
+        raise ValueError("Vastaus ei ole iCalendar-kalenteri.")
     # unfold
     ics = re.sub(r"\r?\n[ \t]", "", ics.replace("\r\n", "\n"))
     out = []
@@ -455,6 +459,7 @@ def parse_schedule_ics(w, child, tokens):
 def init_db(con):
     c = con.cursor()
     c.executescript("""
+    BEGIN IMMEDIATE;
     DROP TABLE IF EXISTS children;
     DROP TABLE IF EXISTS messages;
     DROP TABLE IF EXISTS news;
@@ -477,7 +482,6 @@ def init_db(con):
     CREATE TABLE attendance (child TEXT, text TEXT, marks_json TEXT);
     CREATE TABLE meta (key TEXT, value TEXT);
     """)
-    con.commit()
 
 
 def save_db(con, data):
@@ -509,7 +513,12 @@ def save_db(con, data):
         c.execute("INSERT INTO attendance VALUES (?,?,?)",
                   (key, a["text"], json.dumps(a["marks"], ensure_ascii=False)))
     c.execute("INSERT INTO meta VALUES (?,?)", ("last_run", data["fetched_at"]))
-    con.commit()
+
+
+def replace_snapshot(path, data):
+    with closing(sqlite3.connect(path)) as con, con:
+        init_db(con)
+        save_db(con, data)
 
 
 # --------------------------------------------------------------------------- #
@@ -678,10 +687,7 @@ def main():
 
     # Tallennus
     os.makedirs(EXPORT_DIR, exist_ok=True)
-    con = sqlite3.connect(DB_PATH)
-    init_db(con)
-    save_db(con, data)
-    con.close()
+    replace_snapshot(DB_PATH, data)
     print("\nTallennettu: %s" % DB_PATH)
 
     with open(os.path.join(EXPORT_DIR, "wilma.json"), "w", encoding="utf-8") as fh:
@@ -696,4 +702,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except (requests.RequestException, ValueError, sqlite3.Error):
+        sys.exit("Wilma-haku tai tallennus epäonnistui. Tarkista yhteys ja asetukset.")
