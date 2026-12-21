@@ -28,12 +28,23 @@ suoraan D1:stä (esim. Cloudflaren MCP:llä). D1-vienti on silti **valinnainen**
 Cloudflare-asetuksia työkalu toimii pelkästään paikallisesti (SQLite + Markdown + JSON).
 
 ## Mitä haetaan
-- **Viestit** (otsikko/lähettäjä/pvm + koko runko; oletuksena 6 kk taaksepäin, säädä `WILMA_MSG_MONTHS`)
+- **Viestit** (otsikko/lähettäjä/pvm + koko runko)
 - **Tiedotteet** (`/news`, tuoreimmat; raja `WILMA_NEWS_LIMIT`)
 - **Kokeet** (tulevat + menneet, menneissä arvosanat)
 - **Suoritukset** (arvosanat)
 - **Tuntimerkinnät**
 - **Lukujärjestys** (valinnainen, julkisesta ICS-token-syötteestä)
+
+## Tietokanta säilyy ja päivittyy
+Kanta **ei tyhjene** ajojen välissä. Viestit ja tiedotteet **kertyvät** (lisätään
+avaimella; vanhat säilyvät, jo haettuja viestirunkoja ei haeta uudestaan). Kokeet,
+arvosanat ja lukujärjestys ovat nykytilaa, joten ne **korvataan** per lapsi joka ajolla.
+
+- **Normaali ajo** on inkrementaalinen: hakee vain viime päivien uudet viestit
+  (`WILMA_SYNC_DAYS`, oletus 3) ja lisää ne kantaan.
+- **Täyshaku** hakee koko historian kantaan: `./.venv/bin/python fetch_wilma.py --full`
+  (tai aseta `WILMA_FULL_SYNC=1`). Aja tämä **ensin** kerran, niin kanta täyttyy;
+  sen jälkeen normaali ajo pitää sen ajan tasalla.
 
 ## Käyttöönotto
 
@@ -89,7 +100,9 @@ D1 -kantaan. Konfigurointi **GitHub-secreteillä** (Settings → Secrets and var
 | `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN`, `D1_DATABASE_ID` | ei | vain jos käytät D1-vientiä |
 
 Jos et käytä Cloudflare D1:tä, jätä sen secretit asettamatta — vientivaihe ohitetaan.
-Säädä ajastus (cron) workflow-tiedostossa.
+Säädä ajastus (cron) workflow-tiedostossa. Ajastettu ajo on inkrementaalinen; koko
+historian saa kantaan laukaisemalla workflow'n käsin (**Run workflow**) ja valitsemalla
+**full = true**.
 
 ## Tietosuoja
 - Skripti ei tallenna eikä tulosta salasanaa. `.env`, `children.json`,

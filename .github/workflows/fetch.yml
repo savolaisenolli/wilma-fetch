@@ -5,7 +5,12 @@ on:
   schedule:
     # Cron on UTC:ssä. Suomi = UTC+2 (talvi) / UTC+3 (kesä). Säädä haluamaksesi.
     - cron: "0 15 * * *"   # kerran päivässä, talvella klo 17
-  workflow_dispatch: {}      # manuaalinen laukaisu GitHubin UI:sta
+  workflow_dispatch:
+    inputs:
+      full:
+        description: "Täyshaku: hae koko historia kantaan (muuten vain viime päivät)"
+        type: boolean
+        default: false
 
 jobs:
   fetch:
@@ -39,7 +44,8 @@ jobs:
           WILMA_USERNAME: ${{ secrets.WILMA_USERNAME }}
           WILMA_PASSWORD: ${{ secrets.WILMA_PASSWORD }}
           WILMA_CHILDREN: ${{ secrets.WILMA_CHILDREN }}
-          WILMA_MSG_MONTHS: "6"
+          # Normaaliajo hakee viime päivät; manuaalinen "full"-ajo koko historian.
+          WILMA_FULL_SYNC: ${{ (github.event_name == 'workflow_dispatch' && inputs.full) && '1' || '0' }}
         run: python fetch_wilma.py
 
       - name: Vie Cloudflare D1:een (valinnainen)

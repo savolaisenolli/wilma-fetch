@@ -2,13 +2,11 @@
 # -*- coding: utf-8 -*-
 """
 Hakee lasten tiedot Wilmasta (Visma InSchool) ja tallentaa ne paikallisesti.
-
-Toimii millä tahansa Wilma-instanssilla: aseta koulusi Wilma-osoite ja lapset
-ympäristömuuttujina (ks. .env.example). Skripti hakee datan suoraan HTTP:llä
-(ei pyöritä selainta) ja jäsentää Wilman sivut.
+Toimii millä tahansa Wilma-instanssilla: koulun osoite ja lapset annetaan
+ympäristömuuttujina (WILMA_BASE, WILMA_CHILDREN; ks. .env.example).
 
 Lähteet:
-  - Viestit (saapuneet + arkisto)   -> kirjautuneen istunnon JSON-rajapinta
+  - Viestit (saapuneet + arkisto)   -> kirjautuneen istunnon HTML
   - Tiedotteet (/news)              -> kirjautuneen istunnon HTML
   - Kokeet (tulevat + menneet)      -> kirjautuneen istunnon HTML
   - Suoritukset (arvosanat)         -> kirjautuneen istunnon HTML
@@ -20,12 +18,8 @@ Tallennus:
   - export/<lapsi>.md      (ihmisluettava kooste per lapsi)
   - export/wilma.json      (koko data JSONina)
 
-Asetukset luetaan .env-tiedostosta (samassa kansiossa) tai ympäristömuuttujista:
-  WILMA_BASE      Wilma-instanssin osoite, esim. https://kaupunki.inschool.fi
-  WILMA_USERNAME  Wilma-tunnus
-  WILMA_PASSWORD  Wilma-salasana
-  WILMA_CHILDREN  JSON-lista lapsista (tai tiedosto children.json)
-Skripti ei koskaan tulosta salasanaa.
+Asetukset .env-tiedostosta tai ympäristömuuttujista: WILMA_BASE, WILMA_USERNAME,
+WILMA_PASSWORD, WILMA_CHILDREN. Skripti ei koskaan tulosta salasanaa.
 
 Aja:   ./.venv/bin/python fetch_wilma.py
 """
@@ -44,21 +38,34 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.path.join(HERE, "wilma_data.db")
 EXPORT_DIR = os.path.join(HERE, "export")
 
-# Asetetaan load_config():ssa .env / ympäristömuuttujista.
+# Wilma-instanssi ja lapset asetetaan load_config():ssa (ks. .env.example).
+# role = selaimen osoiterivin "!04120000" ilman huutomerkkiä.
 BASE = ""
 CHILDREN = []
 
-# Montako tiedotetta per lapsi haetaan koko tekstillä (0 = kaikki).
-NEWS_LIMIT = int(os.environ.get("WILMA_NEWS_LIMIT", "60"))
+# --- Haun laajuus ------------------------------------------------------------
+# Tietokanta SÄILYY ajojen välissä: uudet ja muuttuneet rivit päivitetään
+# (upsert), vanhat säilyvät. Normaaliajo hakee vain lyhyen ikkunan tuoreimpia
+# viestejä/tiedotteita; täyshaku (--full tai WILMA_FULL_SYNC=1) hakee koko
+# saatavilla olevan historian kannan alkutäyttöä varten.
+FULL_SYNC = (os.environ.get("WILMA_FULL_SYNC", "0") != "0") or ("--full" in sys.argv)
 
-# Viestit: kuinka monta kuukautta taaksepäin haetaan (oletus 6 kk) ja monenko
-# viestin runko haetaan (0 = kaikki jaksolta). Metatiedot haetaan aina kaikista.
-MSG_MONTHS = int(os.environ.get("WILMA_MSG_MONTHS", "6"))
-MSG_START = os.environ.get(
-    "WILMA_MSG_START",
-    (dt.date.today() - dt.timedelta(days=MSG_MONTHS * 31)).isoformat(),
+# Inkrementaalinen ikkuna viesteille (päivää taaksepäin). Pieni ikkuna pitää
+# Wilma-kuorman kevyenä; jo kannassa olevat viestit säilyvät.
+SYNC_DAYS = int(os.environ.get("WILMA_SYNC_DAYS", "3"))
+# Täyshaun aloituspäivä (tästä taaksepäin kaikki). Wilma palauttaa vain oikeasti
+# olemassa olevat viestit, joten liian varhainenkin päivä on turvallinen.
+FULL_START = os.environ.get("WILMA_FULL_START", "2010-01-01")
+
+MSG_START = os.environ.get("WILMA_MSG_START") or (
+    FULL_START if FULL_SYNC
+    else (dt.date.today() - dt.timedelta(days=SYNC_DAYS)).isoformat()
 )
 MSG_LIMIT = int(os.environ.get("WILMA_MSG_LIMIT", "0"))
+
+# Montako tiedotetta per lapsi käydään läpi (0 = kaikki listatut). Rungot
+# haetaan vain uusille tiedotteille, joten kuorma pysyy pienenä.
+NEWS_LIMIT = 0 if FULL_SYNC else int(os.environ.get("WILMA_NEWS_LIMIT", "60"))
 
 # Oppiaineiden koodit -> selkonimet (lukujärjestystä varten)
 SUBJECTS = {
@@ -74,7 +81,7 @@ WEEKDAYS = ["Maanantai", "Tiistai", "Keskiviikko", "Torstai", "Perjantai",
 
 
 # --------------------------------------------------------------------------- #
-#  Asetukset
+#  Apurit
 # --------------------------------------------------------------------------- #
 def _read_env_file():
     env = {}
@@ -87,7 +94,6 @@ def _read_env_file():
                     continue
                 k, v = line.split("=", 1)
                 env[k.strip()] = v.strip().strip('"').strip("'")
-    # Ympäristömuuttujat menevät .env:n edelle.
     for k in ("WILMA_BASE", "WILMA_USERNAME", "WILMA_PASSWORD", "WILMA_CHILDREN"):
         if os.environ.get(k):
             env[k] = os.environ[k]
@@ -95,31 +101,27 @@ def _read_env_file():
 
 
 def load_config():
-    """Palauta (base, children, username, password)."""
+    """Palauta (base, children, username, password) .env:stä / ympäristöstä."""
     env = _read_env_file()
-
     base = (env.get("WILMA_BASE") or "").rstrip("/")
     if not base:
         sys.exit("Aseta WILMA_BASE (esim. https://kaupunki.inschool.fi). Ks. .env.example.")
     if not base.startswith("http"):
         base = "https://" + base
 
-    children = None
-    ch_json = env.get("WILMA_CHILDREN")
-    if ch_json:
-        try:
-            children = json.loads(ch_json)
-        except ValueError:
-            sys.exit("WILMA_CHILDREN ei ole kelvollista JSONia.")
+    children = []
+    raw = env.get("WILMA_CHILDREN")
+    if raw:
+        children = json.loads(raw)
     else:
-        cf = os.path.join(HERE, "children.json")
-        if os.path.exists(cf):
-            children = json.load(open(cf, encoding="utf-8"))
+        cp = os.path.join(HERE, "children.json")
+        if os.path.exists(cp):
+            with open(cp, encoding="utf-8") as fh:
+                children = json.load(fh)
     if not children:
-        sys.exit(
-            "Aseta WILMA_CHILDREN (JSON-lista) tai luo children.json "
-            "(ks. children.example.json)."
-        )
+        sys.exit("Aseta lapset: WILMA_CHILDREN (JSON) tai children.json. Ks. .env.example.")
+    for ch in children:
+        ch.setdefault("student", "")
 
     user = env.get("WILMA_USERNAME")
     pw = env.get("WILMA_PASSWORD")
@@ -146,9 +148,8 @@ def _dedup_words(s):
 
 
 def _clean_teacher(s):
-    """Siisti opettajakenttä: pudota lyhennekoodit alusta. Esim.
-    'MeMa Meikäläinen Matti' -> 'Meikäläinen Matti';
-    'MeMa Meikäläinen Matti/ViVi Virtanen Vilma' -> 'Meikäläinen Matti / Virtanen Vilma'."""
+    """Siisti opettajakenttä: pudota lyhennekoodit (esim. 'MeiMa Meikäläinen Maija'
+    -> 'Meikäläinen Maija'; 'ViVi Virtanen Ville/MaMa Mallikas Matti' -> 'Virtanen Ville / Mallikas Matti')."""
     parts = []
     for seg in s.split("/"):
         toks = seg.split()
@@ -173,7 +174,7 @@ class Wilma:
         r.raise_for_status()
         sid = r.json().get("SessionID")
         if not sid:
-            sys.exit("Ei saatu SessionID:tä Wilmasta (/index_json). Tarkista WILMA_BASE.")
+            sys.exit("Ei saatu SessionID:tä Wilmasta (/index_json).")
         # 2) lähetä tunnukset
         login_response = self.s.post(
             BASE + "/login",
@@ -182,7 +183,7 @@ class Wilma:
             timeout=30,
         )
         login_response.raise_for_status()
-        # 3) varmista että istunto on auki
+        # 3) varmista että istunto on auki (nostaa virheen jos saadaan login-sivu)
         self.get_url(BASE + "/", authenticated=True)
 
     def get(self, role, path):
@@ -203,11 +204,13 @@ class Wilma:
 # --------------------------------------------------------------------------- #
 #  Osioiden jäsentäjät
 # --------------------------------------------------------------------------- #
-def parse_messages(w, child):
+def parse_messages(w, child, known_ids=None):
     """Viestit JSON-rajapinnasta.
       lista : /messages/list?startdate=YYYY-MM-DD  -> {"Messages":[...]}
       runko : /messages/<id>?format=json           -> {"messages":[{ContentHtml}]}
-    Metatiedot haetaan kaikista; runko tuoreimmista MSG_LIMIT-viestistä."""
+    Palauttaa vain UUDET viestit (joita ei vielä ole kannassa); jo tallennetut
+    säilyvät eikä niiden runkoa haeta uudestaan. Hakuikkuna: MSG_START."""
+    known_ids = known_ids or set()
     out = []
     raw = w.get(child["role"], "/messages/list?startdate=%s" % MSG_START)
     payload = json.loads(raw)
@@ -219,16 +222,20 @@ def parse_messages(w, child):
     # uusin ensin (TimeStamp on ISO-muotoinen, joten merkkijonolajittelu riittää)
     msgs.sort(key=lambda m: m.get("TimeStamp", ""), reverse=True)
     limit = len(msgs) if MSG_LIMIT <= 0 else MSG_LIMIT
-    for i, m in enumerate(msgs):
+    fetched = 0
+    for m in msgs:
+        mid = str(m.get("Id", ""))
+        if mid in known_ids:
+            continue  # jo kannassa — säilytetään, ei haeta uudestaan
         rec = {
-            "id": str(m.get("Id", "")),
+            "id": mid,
             "folder": str(m.get("Folder", "")),
             "date": m.get("TimeStamp", ""),
             "sender": m.get("Sender", "") or m.get("Senders", ""),
             "subject": m.get("Subject", ""),
             "body": "",
         }
-        if i < limit:
+        if fetched < limit:
             dj = json.loads(w.get(child["role"], "/messages/%s?format=json" % rec["id"]))
             messages = dj.get("messages") if isinstance(dj, dict) else None
             if not isinstance(messages, list) or not messages or not isinstance(messages[0], dict):
@@ -238,6 +245,7 @@ def parse_messages(w, child):
                 rec["sender"] = dm["Sender"]
             html = dm.get("ContentHtml", "") or ""
             rec["body"] = clean(soup_of(html).get_text("\n"))[:8000]
+            fetched += 1
         out.append(rec)
     return out
 
@@ -256,9 +264,11 @@ def _parse_fi_date(s):
         return None
 
 
-def parse_news(w, child):
-    """Tiedotteet: haetaan jokaisen tiedotteen sivu, otsikko + pvm + runko
-    oikeasta artikkelilohkosta (ei sivupalkista), lajitellaan uusin ensin."""
+def parse_news(w, child, known_ids=None):
+    """Tiedotteet: palauttaa vain UUDET tiedotteet (joita ei vielä ole kannassa).
+    Jo tallennettujen runkoa ei haeta uudestaan. Otsikko + pvm + runko oikeasta
+    artikkelilohkosta (ei sivupalkista), lajitellaan uusin ensin."""
+    known_ids = known_ids or set()
     soup = soup_of(w.get(child["role"], "/news"))
     seen = set()
     ids = []
@@ -270,6 +280,10 @@ def parse_news(w, child):
 
     out = []
     for nid in ids:
+        if nid in known_ids:
+            continue  # jo kannassa — säilytetään, ei haeta uudestaan
+        if NEWS_LIMIT and len(out) >= NEWS_LIMIT:
+            break
         rec = {"id": nid, "title": "", "date": "", "body": ""}
         d = soup_of(w.get(child["role"], "/news/%s" % nid))
         main = d.find(id="main-content") or d.body
@@ -297,8 +311,6 @@ def parse_news(w, child):
 
     # Uusin ensin; päivämäärättömät (esim. pysyvät tiedotteet) viimeiseksi.
     out.sort(key=lambda r: r["date"] or "0000-00-00", reverse=True)
-    if NEWS_LIMIT > 0:
-        out = out[:NEWS_LIMIT]
     return out
 
 
@@ -454,48 +466,86 @@ def parse_schedule_ics(w, child, tokens):
 
 
 # --------------------------------------------------------------------------- #
-#  Tallennus: SQLite
+#  Tallennus: SQLite  (kanta SÄILYY ajojen välissä)
 # --------------------------------------------------------------------------- #
-def init_db(con):
+# Kertyvät taulut (messages, news) upsertataan avaimella -> uudet lisätään,
+# muuttuneet päivittyvät, vanhat säilyvät. Nykytilataulut (exams, grades,
+# lessons, attendance) korvataan per lapsi joka ajolla (Wilma palauttaa ne aina
+# täysimääräisinä). Skeemaa muutettaessa SCHEMA_VERSION nostetaan: paikallinen
+# kanta rakennetaan silloin uusiksi (auktoritatiivinen historia on D1:ssä).
+SCHEMA_VERSION = 2
+
+SCHEMA_SQL = """
+CREATE TABLE children (key TEXT PRIMARY KEY, name TEXT, role TEXT, student TEXT);
+CREATE TABLE messages (child TEXT, msg_id TEXT, folder TEXT, date TEXT,
+                       sender TEXT, subject TEXT, body TEXT,
+                       PRIMARY KEY (child, msg_id));
+CREATE TABLE news (child TEXT, news_id TEXT, date TEXT, title TEXT, body TEXT,
+                   PRIMARY KEY (child, news_id));
+CREATE TABLE exams (child TEXT, status TEXT, date TEXT, subject TEXT,
+                    teacher TEXT, details TEXT, grade TEXT, verbal TEXT);
+CREATE TABLE grades (child TEXT, level INT, name TEXT, grade TEXT,
+                     grade_name TEXT, date TEXT);
+CREATE TABLE lessons (child TEXT, weekday TEXT, weekday_num INT, start TEXT,
+                      end TEXT, subject_code TEXT, subject TEXT, teacher TEXT,
+                      room TEXT, until TEXT, every_other_week INT);
+CREATE TABLE attendance (child TEXT PRIMARY KEY, text TEXT, marks_json TEXT);
+CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
+"""
+
+CURRENT_STATE_TABLES = ("exams", "grades", "lessons")
+
+
+def ensure_schema(con):
+    """Luo taulut jos puuttuvat. Jos skeemaversio on vanha/puuttuu, rakennetaan
+    kanta uusiksi (kertaluonteisesti)."""
     c = con.cursor()
-    c.executescript("""
-    BEGIN IMMEDIATE;
-    DROP TABLE IF EXISTS children;
-    DROP TABLE IF EXISTS messages;
-    DROP TABLE IF EXISTS news;
-    DROP TABLE IF EXISTS exams;
-    DROP TABLE IF EXISTS grades;
-    DROP TABLE IF EXISTS lessons;
-    DROP TABLE IF EXISTS attendance;
-    DROP TABLE IF EXISTS meta;
-    CREATE TABLE children (key TEXT, name TEXT, role TEXT, student TEXT);
-    CREATE TABLE messages (child TEXT, folder TEXT, msg_id TEXT, date TEXT,
-                           sender TEXT, subject TEXT, body TEXT);
-    CREATE TABLE news (child TEXT, news_id TEXT, date TEXT, title TEXT, body TEXT);
-    CREATE TABLE exams (child TEXT, status TEXT, date TEXT, subject TEXT,
-                        teacher TEXT, details TEXT, grade TEXT, verbal TEXT);
-    CREATE TABLE grades (child TEXT, level INT, name TEXT, grade TEXT,
-                         grade_name TEXT, date TEXT);
-    CREATE TABLE lessons (child TEXT, weekday TEXT, weekday_num INT, start TEXT,
-                          end TEXT, subject_code TEXT, subject TEXT, teacher TEXT,
-                          room TEXT, until TEXT, every_other_week INT);
-    CREATE TABLE attendance (child TEXT, text TEXT, marks_json TEXT);
-    CREATE TABLE meta (key TEXT, value TEXT);
-    """)
+    ver = None
+    try:
+        row = c.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
+        ver = int(row[0]) if row and str(row[0]).isdigit() else None
+    except sqlite3.Error:
+        ver = None
+    if ver != SCHEMA_VERSION:
+        for t in ("children", "messages", "news", "exams", "grades",
+                  "lessons", "attendance", "meta"):
+            c.execute("DROP TABLE IF EXISTS %s" % t)
+        c.executescript(SCHEMA_SQL)
+        c.execute("INSERT INTO meta (key, value) VALUES ('schema_version', ?)",
+                  (str(SCHEMA_VERSION),))
+        con.commit()
+
+
+def read_known_ids(con):
+    """Palauta per lapsi jo tallennetut viesti- ja tiedote-id:t (säilytettävät)."""
+    known = {"messages": {}, "news": {}}
+    for ch in CHILDREN:
+        known["messages"][ch["key"]] = {
+            r[0] for r in con.execute(
+                "SELECT msg_id FROM messages WHERE child=?", (ch["key"],))}
+        known["news"][ch["key"]] = {
+            r[0] for r in con.execute(
+                "SELECT news_id FROM news WHERE child=?", (ch["key"],))}
+    return known
 
 
 def save_db(con, data):
     c = con.cursor()
     for ch in data["children"]:
-        c.execute("INSERT INTO children VALUES (?,?,?,?)",
-                  (ch["key"], ch["name"], ch["role"], ch.get("student", "")))
+        c.execute("INSERT OR REPLACE INTO children VALUES (?,?,?,?)",
+                  (ch["key"], ch["name"], ch["role"], ch["student"]))
     for key, d in data["by_child"].items():
+        # Nykytilataulut: korvaa tämän lapsen rivit tuoreilla.
+        for tbl in CURRENT_STATE_TABLES:
+            c.execute("DELETE FROM %s WHERE child=?" % tbl, (key,))
+        c.execute("DELETE FROM attendance WHERE child=?", (key,))
+        # Kertyvät taulut: upsert (vain uudet rivit tulevat parserilta).
         for m in d["messages"]:
-            c.execute("INSERT INTO messages VALUES (?,?,?,?,?,?,?)",
-                      (key, m["folder"], m["id"], m["date"], m["sender"],
+            c.execute("INSERT OR REPLACE INTO messages VALUES (?,?,?,?,?,?,?)",
+                      (key, m["id"], m["folder"], m["date"], m["sender"],
                        m["subject"], m["body"]))
         for n in d["news"]:
-            c.execute("INSERT INTO news VALUES (?,?,?,?,?)",
+            c.execute("INSERT OR REPLACE INTO news VALUES (?,?,?,?,?)",
                       (key, n["id"], n["date"], n["title"], n["body"]))
         for e in d["exams"]:
             c.execute("INSERT INTO exams VALUES (?,?,?,?,?,?,?,?)",
@@ -510,15 +560,61 @@ def save_db(con, data):
                        l["subject_code"], l["subject"], l["teacher"], l["room"],
                        l["until"], 1 if l["every_other_week"] else 0))
         a = d["attendance"]
-        c.execute("INSERT INTO attendance VALUES (?,?,?)",
+        c.execute("INSERT OR REPLACE INTO attendance VALUES (?,?,?)",
                   (key, a["text"], json.dumps(a["marks"], ensure_ascii=False)))
-    c.execute("INSERT INTO meta VALUES (?,?)", ("last_run", data["fetched_at"]))
+    c.execute("INSERT OR REPLACE INTO meta VALUES (?,?)", ("last_run", data["fetched_at"]))
 
 
-def replace_snapshot(path, data):
-    with closing(sqlite3.connect(path)) as con, con:
-        init_db(con)
-        save_db(con, data)
+def write_db(path, data):
+    """Päivitä kanta yhtenä transaktiona (upsert; kanta säilyy). Jos tallennus
+    epäonnistuu, edellinen data säilyy koskemattomana."""
+    with closing(sqlite3.connect(path)) as con:
+        ensure_schema(con)
+        with con:
+            save_db(con, data)
+
+
+def load_all(con):
+    """Lue koko kannan sisältö (kaikki kertynyt data) vientejä varten."""
+    children = [{"key": r[0], "name": r[1], "role": r[2], "student": r[3]}
+                for r in con.execute(
+                    "SELECT key,name,role,student FROM children ORDER BY key")]
+    by_child = {}
+    for ch in children:
+        k = ch["key"]
+        msgs = [{"id": r[0], "folder": r[1], "date": r[2], "sender": r[3],
+                 "subject": r[4], "body": r[5]}
+                for r in con.execute(
+                    "SELECT msg_id,folder,date,sender,subject,body FROM messages "
+                    "WHERE child=? ORDER BY date DESC", (k,))]
+        news = [{"id": r[0], "date": r[1], "title": r[2], "body": r[3]}
+                for r in con.execute(
+                    "SELECT news_id,date,title,body FROM news "
+                    "WHERE child=? ORDER BY date DESC", (k,))]
+        exams = [{"status": r[0], "date": r[1], "subject": r[2], "teacher": r[3],
+                  "details": r[4], "grade": r[5], "verbal": r[6]}
+                 for r in con.execute(
+                    "SELECT status,date,subject,teacher,details,grade,verbal "
+                    "FROM exams WHERE child=?", (k,))]
+        grades = [{"level": r[0], "name": r[1], "grade": r[2],
+                   "grade_name": r[3], "date": r[4]}
+                  for r in con.execute(
+                    "SELECT level,name,grade,grade_name,date FROM grades "
+                    "WHERE child=?", (k,))]
+        lessons = [{"weekday": r[0], "weekday_num": r[1], "start": r[2], "end": r[3],
+                    "subject_code": r[4], "subject": r[5], "teacher": r[6],
+                    "room": r[7], "until": r[8], "every_other_week": bool(r[9])}
+                   for r in con.execute(
+                    "SELECT weekday,weekday_num,start,end,subject_code,subject,"
+                    "teacher,room,until,every_other_week FROM lessons "
+                    "WHERE child=? ORDER BY weekday_num,start", (k,))]
+        arow = con.execute(
+            "SELECT text,marks_json FROM attendance WHERE child=?", (k,)).fetchone()
+        attendance = ({"text": arow[0], "marks": json.loads(arow[1] or "[]")}
+                      if arow else {"text": "", "marks": []})
+        by_child[k] = {"messages": msgs, "news": news, "exams": exams,
+                       "grades": grades, "lessons": lessons, "attendance": attendance}
+    return children, by_child
 
 
 # --------------------------------------------------------------------------- #
@@ -651,16 +747,22 @@ def write_markdown(child, d, fetched_at):
 def main():
     global BASE, CHILDREN
     BASE, CHILDREN, user, pw = load_config()
-
     tokens = {}
     tp = os.path.join(HERE, "lukujarjestykset.json")
     if os.path.exists(tp):
-        tokens = json.load(open(tp, encoding="utf-8"))
+        with open(tp, encoding="utf-8") as fh:
+            tokens = json.load(fh)
+
+    # Lue jo tallennetut id:t ennen hakua (säilytettävät; vältetään turha haku).
+    with closing(sqlite3.connect(DB_PATH)) as con:
+        ensure_schema(con)
+        known = read_known_ids(con)
 
     w = Wilma()
     print("Kirjaudutaan Wilmaan...")
     w.login(user, pw)
-    print("Kirjautuminen onnistui.\n")
+    mode = "TÄYSHAKU (koko historia)" if FULL_SYNC else "inkrementaalinen (%d vrk)" % SYNC_DAYS
+    print("Kirjautuminen onnistui. Tila: %s\n" % mode)
 
     fetched_at = dt.datetime.now().strftime("%Y-%m-%d %H:%M")
     data = {"fetched_at": fetched_at, "children": CHILDREN, "by_child": {}}
@@ -669,9 +771,9 @@ def main():
         print("Haetaan: %s" % ch["name"])
         d = {}
         print("  - viestit")
-        d["messages"] = parse_messages(w, ch)
+        d["messages"] = parse_messages(w, ch, known["messages"].get(ch["key"]))
         print("  - tiedotteet")
-        d["news"] = parse_news(w, ch)
+        d["news"] = parse_news(w, ch, known["news"].get(ch["key"]))
         print("  - kokeet")
         d["exams"] = parse_exams(w, ch)
         print("  - suoritukset")
@@ -681,21 +783,25 @@ def main():
         print("  - lukujärjestys")
         d["lessons"] = parse_schedule_ics(w, ch, tokens)
         data["by_child"][ch["key"]] = d
-        print("    viestejä=%d tiedotteita=%d kokeita=%d arvosanoja=%d tunteja=%d"
+        print("    uusia viestejä=%d uusia tiedotteita=%d kokeita=%d arvosanoja=%d tunteja=%d"
               % (len(d["messages"]), len(d["news"]), len(d["exams"]),
                  len(d["grades"]), len(d["lessons"])))
 
-    # Tallennus
+    # Tallennus (upsert yhtenä transaktiona; kanta säilyy, virheessä ei muuteta).
     os.makedirs(EXPORT_DIR, exist_ok=True)
-    replace_snapshot(DB_PATH, data)
-    print("\nTallennettu: %s" % DB_PATH)
+    write_db(DB_PATH, data)
+    print("\nPäivitetty: %s" % DB_PATH)
 
+    # Viennit koko kannan sisällöstä (ei vain tämän ajon uusista riveistä).
+    with closing(sqlite3.connect(DB_PATH)) as con:
+        all_children, by_child = load_all(con)
+    full = {"fetched_at": fetched_at, "children": all_children, "by_child": by_child}
     with open(os.path.join(EXPORT_DIR, "wilma.json"), "w", encoding="utf-8") as fh:
-        json.dump(data, fh, ensure_ascii=False, indent=2)
+        json.dump(full, fh, ensure_ascii=False, indent=2)
     print("Tallennettu: %s" % os.path.join(EXPORT_DIR, "wilma.json"))
 
-    for ch in CHILDREN:
-        p = write_markdown(ch, data["by_child"][ch["key"]], fetched_at)
+    for ch in all_children:
+        p = write_markdown(ch, by_child[ch["key"]], fetched_at)
         print("Tallennettu: %s" % p)
 
     print("\nValmis.")
