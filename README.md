@@ -8,6 +8,25 @@ lapset annetaan ympäristömuuttujina, mitään ei ole kovakoodattu.
 > Epävirallinen apuväline omien lastesi tietojen lukemiseen omilla tunnuksillasi.
 > Ei liity Vismaan. Käytä vastuullisesti ja omien tunnustesi puitteissa.
 
+## Miksi tämä on olemassa
+
+Wilman oma sovellus on kömpelö, kun pitää seurata useamman lapsen asioita: viestit,
+kokeet, lukujärjestykset ja tiedotteet ovat eri näkymissä ja kunkin lapsen takana
+erikseen. Tämä työkalu hakee **kaiken kerralla yhteen paikkaan**, josta sen voi lukea
+tai kysellä nopeasti — myös tekoälyavustajalla (esim. Claude). Näin ei tarvitse
+klikkailla Wilmaa läpi joka kerta, vaan esim. "mitä kokeita ensi viikolla" selviää
+yhdellä kyselyllä.
+
+**Ajatuksena on peilata data Cloudflare D1:een.** Haku ajetaan ajastetusti (GitHub
+Actions) ja tulos viedään **Cloudflare D1** -kantaan (serverless-SQLite). D1 on
+**ilmainen anteliaaseen rajaan asti** — pieni perhekäyttö mahtuu reilusti ilmaistasolle
+(ilmaisplanissa mm. useamman gigan tallennustila ja kymmeniätuhansia kirjoituksia
+vuorokaudessa; tarkista nykyiset rajat [Cloudflaren hinnoittelusta](https://developers.cloudflare.com/d1/platform/pricing/)).
+Näin saat aina ajantasaisen, **mistä tahansa kyseltävän peilin** Wilman tiedoista
+ilman että kirjaudut Wilmaan joka kerta — ja tekoälyavustaja voi lukea tuoreimmat
+suoraan D1:stä (esim. Cloudflaren MCP:llä). D1-vienti on silti **valinnainen**: ilman
+Cloudflare-asetuksia työkalu toimii pelkästään paikallisesti (SQLite + Markdown + JSON).
+
 ## Mitä haetaan
 - **Viestit** (otsikko/lähettäjä/pvm + koko runko; oletuksena 6 kk taaksepäin, säädä `WILMA_MSG_MONTHS`)
 - **Tiedotteet** (`/news`, tuoreimmat; raja `WILMA_NEWS_LIMIT`)
