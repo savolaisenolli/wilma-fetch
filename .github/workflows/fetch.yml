@@ -1,0 +1,50 @@
+name: wilma-fetch
+
+# Ajastettu haku. Konfigurointi GitHub-secreteillä (ks. README).
+on:
+  schedule:
+    # Cron on UTC:ssä. Suomi = UTC+2 (talvi) / UTC+3 (kesä). Säädä haluamaksesi.
+    - cron: "0 15 * * *"   # kerran päivässä, talvella klo 17
+  workflow_dispatch: {}      # manuaalinen laukaisu GitHubin UI:sta
+
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Asenna riippuvuudet
+        run: pip install -r requirements.txt
+
+      - name: Kirjoita lukujärjestysten ICS-tokenit (valinnainen)
+        env:
+          WILMA_ICS_JSON: ${{ secrets.WILMA_ICS_JSON }}
+        run: |
+          if [ -n "$WILMA_ICS_JSON" ]; then
+            printf '%s' "$WILMA_ICS_JSON" > lukujarjestykset.json
+            echo "ICS-tokenit kirjoitettu."
+          else
+            echo "WILMA_ICS_JSON ei asetettu — lukujärjestys ohitetaan."
+          fi
+
+      - name: Hae Wilmasta
+        env:
+          WILMA_BASE: ${{ secrets.WILMA_BASE }}
+          WILMA_USERNAME: ${{ secrets.WILMA_USERNAME }}
+          WILMA_PASSWORD: ${{ secrets.WILMA_PASSWORD }}
+          WILMA_CHILDREN: ${{ secrets.WILMA_CHILDREN }}
+          WILMA_MSG_MONTHS: "6"
+        run: python fetch_wilma.py
+
+      - name: Vie Cloudflare D1:een (valinnainen)
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          D1_DATABASE_ID: ${{ secrets.D1_DATABASE_ID }}
+        run: python upload_d1.py

@@ -1,0 +1,4 @@
+{
+  "_ohje": "Valinnainen. Avaimet ovat children.json:n 'key'-arvoja. 'ics' on Wilman lukujärjestyksen julkinen token-syöte: Wilma -> Työjärjestys -> Vie kalenteriin -> kopioi linkki.",
+  "lapsi1": { "ics": "https://kaupunki.inschool.fi/schedule/export/students/120001/Wilma.ics?token=KORVAA_TOKENILLA" }
+}

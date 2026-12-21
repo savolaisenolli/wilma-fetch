@@ -1,0 +1,80 @@
+# wilma-fetch
+
+Hakee lasten tiedot **Wilmasta** (Visma InSchool) ja tallentaa ne paikallisesti
+luettavaan muotoon. Skripti hakee datan suoraan HTTP:llä (ei pyöritä selainta) ja
+jäsentää Wilman sivut. Toimii millä tahansa Wilma-instanssilla — koulusi osoite ja
+lapset annetaan ympäristömuuttujina, mitään ei ole kovakoodattu.
+
+> Epävirallinen apuväline omien lastesi tietojen lukemiseen omilla tunnuksillasi.
+> Ei liity Vismaan. Käytä vastuullisesti ja omien tunnustesi puitteissa.
+
+## Mitä haetaan
+- **Viestit** (otsikko/lähettäjä/pvm + koko runko; oletuksena 6 kk taaksepäin, säädä `WILMA_MSG_MONTHS`)
+- **Tiedotteet** (`/news`, tuoreimmat; raja `WILMA_NEWS_LIMIT`)
+- **Kokeet** (tulevat + menneet, menneissä arvosanat)
+- **Suoritukset** (arvosanat)
+- **Tuntimerkinnät**
+- **Lukujärjestys** (valinnainen, julkisesta ICS-token-syötteestä)
+
+## Käyttöönotto
+
+1. **Kopioi asetukset:**
+   ```bash
+   cp .env.example .env
+   ```
+   Täytä `.env`:
+   - `WILMA_BASE` — koulusi Wilma-osoite, esim. `https://kaupunki.inschool.fi`
+     (näet sen selaimen osoiteriviltä kun olet kirjautunut Wilmaan).
+   - `WILMA_USERNAME`, `WILMA_PASSWORD` — huoltajan Wilma-tunnukset.
+   - `WILMA_CHILDREN` — lapset JSON-listana. Vaihtoehtoisesti `cp children.example.json children.json` ja muokkaa sitä.
+
+   **Lapsen `role`:** kirjaudu Wilmaan, valitse lapsi, ja katso selaimen osoiteriviltä
+   osa `/!04120000/` — `role` on tuo numero ilman huutomerkkiä.
+
+2. **Asenna riippuvuudet:**
+   ```bash
+   python3 -m venv .venv
+   ./.venv/bin/pip install -r requirements.txt
+   ```
+
+## Ajo
+```bash
+./run.sh
+```
+tai `./.venv/bin/python fetch_wilma.py`
+
+## Tulokset
+- `wilma_data.db` — SQLite-kanta (kysele esim. `sqlite3 wilma_data.db`)
+- `export/<lapsi>.md` — ihmisluettava kooste per lapsi
+- `export/wilma.json` — koko data JSONina
+
+```bash
+sqlite3 wilma_data.db "SELECT child, date, subject, grade FROM exams WHERE status='mennyt' ORDER BY date DESC LIMIT 20;"
+```
+
+## Lukujärjestys (valinnainen)
+Luo `lukujarjestykset.json` (ks. `lukujarjestykset.example.json`). ICS-linkin saa:
+Wilma → Työjärjestys → *Vie kalenteriin* → kopioi linkki. Ilman tiedostoa
+lukujärjestys ohitetaan.
+
+## Pilvi: GitHub Actions (valinnainen)
+`.github/workflows/fetch.yml` voi ajaa haun ajastetusti ja viedä datan Cloudflare
+D1 -kantaan. Konfigurointi **GitHub-secreteillä** (Settings → Secrets and variables → Actions):
+
+| Secret | Pakollinen | Selitys |
+|---|---|---|
+| `WILMA_BASE` | kyllä | Wilma-osoite |
+| `WILMA_USERNAME`, `WILMA_PASSWORD` | kyllä | tunnukset |
+| `WILMA_CHILDREN` | kyllä | lapset JSONina |
+| `WILMA_ICS_JSON` | ei | `lukujarjestykset.json`:n sisältö |
+| `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN`, `D1_DATABASE_ID` | ei | vain jos käytät D1-vientiä |
+
+Jos et käytä Cloudflare D1:tä, jätä sen secretit asettamatta — vientivaihe ohitetaan.
+Säädä ajastus (cron) workflow-tiedostossa.
+
+## Tietosuoja
+- Skripti ei tallenna eikä tulosta salasanaa. `.env`, `children.json`,
+  `lukujarjestykset.json`, `wilma_data.db` ja `export/` ovat `.gitignore`ssa.
+- Repo sisältää vain geneerisen koodin — omat tietosi jäävät vain `.env`:iin /
+  `children.json`:iin paikallisesti ja GitHub-secretteihin.
+- Haku tapahtuu vain kun ajat sen itse (tai ajastettuna, jos otat workflow'n käyttöön).

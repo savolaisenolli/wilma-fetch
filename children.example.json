@@ -1,0 +1,4 @@
+[
+  { "key": "lapsi1", "name": "Lapsi Yksi", "role": "04120001", "student": "120001" },
+  { "key": "lapsi2", "name": "Lapsi Kaksi", "role": "04120002", "student": "120002" }
+]

@@ -1,0 +1,10 @@
+# Salaisuudet ja henkilödata — ei versionhallintaan
+.env
+.venv/
+children.json
+lukujarjestykset.json
+wilma_data.db
+export/
+raw/
+__pycache__/
+*.pyc
