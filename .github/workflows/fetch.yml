@@ -1,10 +1,12 @@
 name: wilma-fetch
 
-# Ajastettu haku. Konfigurointi GitHub-secreteillä (ks. README).
+# Haku. Konfigurointi GitHub-secreteillä (ks. README).
 on:
-  schedule:
-    # Cron on UTC:ssä. Suomi = UTC+2 (talvi) / UTC+3 (kesä). Säädä haluamaksesi.
-    - cron: "0 15 * * *"   # kerran päivässä, talvella klo 17
+  # Ajastus pois oletuksena: ota käyttöön vasta kun olet asettanut secretit
+  # (muuten ajastettu ajo kaatuu tunnusten puuttuessa). Poista kommentit alta.
+  # schedule:
+  #   # Cron on UTC:ssä. Suomi = UTC+2 (talvi) / UTC+3 (kesä). Säädä haluamaksesi.
+  #   - cron: "0 15 * * *"   # kerran päivässä, talvella klo 17
   workflow_dispatch:
     inputs:
       full:
