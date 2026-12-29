@@ -11,6 +11,9 @@ import fetch_wilma
 
 CH = {"key": "a", "name": "A", "role": "1", "student": "1"}
 
+# Ikkuna, joka pitää kaikki merkinnät (full) -> testit kohdistuvat known-id-logiikkaan.
+WIN = fetch_wilma.SyncWindow(full=True, start="2010-01-01")
+
 
 def _child_data(messages=None, news=None, exams=None):
     return {"messages": messages or [], "news": news or [], "exams": exams or [],
@@ -62,31 +65,75 @@ class SchemaUpsertTests(unittest.TestCase):
                     rows = con.execute("SELECT status,grade FROM exams WHERE child='a'").fetchall()
             self.assertEqual(rows, [("mennyt", "9")])  # korvattu, ei kahta riviä
 
+    def test_all_sections_roundtrip(self):
+        # Jokaisen osion to_row/from_row-muunnos säilyy kannan läpi (rekisterin vartija).
+        with tempfile.TemporaryDirectory() as folder:
+            db = str(Path(folder) / "w.db")
+            with patch.object(fetch_wilma, "CHILDREN", [CH]):
+                d = {
+                    "messages": [_msg("1")],
+                    "news": [{"id": "7", "date": "2026-12-02", "title": "T", "body": "B"}],
+                    "exams": [{"status": "tuleva", "date": "2026-12-10", "subject": "Ma",
+                               "teacher": "", "details": "", "grade": "", "verbal": ""}],
+                    "grades": [{"level": 1, "name": "Ma", "grade": "9",
+                                "grade_name": "kiitettävä", "date": "2026-12-01"}],
+                    "lessons": [{"weekday": "Maanantai", "weekday_num": 0, "start": "08:00",
+                                 "end": "09:00", "subject_code": "ma", "subject": "Matematiikka",
+                                 "teacher": "Ope", "room": "A1", "until": "",
+                                 "every_other_week": True}],
+                    "attendance": {"text": "ok", "marks": [["a", "b"]]},
+                }
+                fetch_wilma.write_db(db, _data({"a": d}))
+                with closing(sqlite3.connect(db)) as con:
+                    children, by_child = fetch_wilma.load_all(con)
+            got = by_child["a"]
+            self.assertEqual(children[0]["key"], "a")
+            self.assertEqual(got["messages"][0]["id"], "1")
+            self.assertEqual(got["news"][0]["id"], "7")
+            self.assertEqual(got["exams"][0]["subject"], "Ma")
+            self.assertEqual(got["grades"][0]["grade"], "9")
+            self.assertEqual(got["lessons"][0]["every_other_week"], True)  # bool säilyy
+            self.assertEqual(got["attendance"]["marks"], [["a", "b"]])
+
 
 class ParseTests(unittest.TestCase):
     def test_messages_empty_list_is_success(self):
         w = Mock()
-        w.get.return_value = '{"Messages": []}'
-        self.assertEqual(fetch_wilma.parse_messages(w, {"role": "1"}), [])
+        w.get_json.return_value = {"Messages": []}
+        self.assertEqual(fetch_wilma.parse_messages(w, {"role": "1"}, WIN), [])
 
     def test_messages_malformed_raises(self):
         w = Mock()
-        w.get.return_value = '{"error": "Login required"}'
+        w.get_json.return_value = {"error": "Login required"}
         with self.assertRaises(ValueError):
-            fetch_wilma.parse_messages(w, {"role": "1"})
+            fetch_wilma.parse_messages(w, {"role": "1"}, WIN)
 
     def test_messages_timeout_raises(self):
         w = Mock()
-        w.get.side_effect = requests.Timeout
+        w.get_json.side_effect = requests.Timeout
         with self.assertRaises(requests.Timeout):
-            fetch_wilma.parse_messages(w, {"role": "1"})
+            fetch_wilma.parse_messages(w, {"role": "1"}, WIN)
 
     def test_known_message_id_is_skipped(self):
         w = Mock()
-        w.get.return_value = '{"Messages":[{"Id":5,"TimeStamp":"2026-12-01T10:00","Subject":"S"}]}'
+        w.get_json.return_value = {"Messages": [
+            {"Id": 5, "TimeStamp": "2026-12-01 10:00", "Subject": "S"}]}
         # id 5 jo kannassa -> ei runkohakua, palautetaan tyhjä
-        self.assertEqual(fetch_wilma.parse_messages(w, {"role": "1"}, known_ids={"5"}), [])
-        self.assertEqual(w.get.call_count, 1)  # vain lista, ei runkohakua
+        self.assertEqual(
+            fetch_wilma.parse_messages(w, {"role": "1"}, WIN, known_ids={"5"}), [])
+        self.assertEqual(w.get_json.call_count, 1)  # vain lista, ei runkohakua
+
+    def test_incremental_window_filters_old_messages(self):
+        w = Mock()
+        w.get_json.side_effect = [
+            {"Messages": [
+                {"Id": 1, "TimeStamp": "2026-12-28 09:00", "Subject": "uusi"},
+                {"Id": 2, "TimeStamp": "2026-01-01 09:00", "Subject": "vanha"}]},
+            {"messages": [{"Id": 1, "ContentHtml": "<p>hei</p>", "Sender": "Ope"}]},
+        ]
+        win = fetch_wilma.SyncWindow(full=False, start="2026-12-20")
+        out = fetch_wilma.parse_messages(w, {"role": "1"}, win)
+        self.assertEqual([m["id"] for m in out], ["1"])  # vanha jää ikkunan ulkopuolelle
 
     def test_calendar_bad_response_raises(self):
         w = Mock()

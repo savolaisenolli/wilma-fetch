@@ -6,7 +6,7 @@ Toimii millä tahansa Wilma-instanssilla: koulun osoite ja lapset annetaan
 ympäristömuuttujina (WILMA_BASE, WILMA_CHILDREN; ks. .env.example).
 
 Lähteet:
-  - Viestit (saapuneet + arkisto)   -> kirjautuneen istunnon HTML
+  - Viestit (saapuneet + arkisto)   -> kirjautuneen istunnon JSON
   - Tiedotteet (/news)              -> kirjautuneen istunnon HTML
   - Kokeet (tulevat + menneet)      -> kirjautuneen istunnon HTML
   - Suoritukset (arvosanat)         -> kirjautuneen istunnon HTML
@@ -18,10 +18,18 @@ Tallennus:
   - export/<lapsi>.md      (ihmisluettava kooste per lapsi)
   - export/wilma.json      (koko data JSONina)
 
+Rakenne:
+  - schema.py   omistaa taulujen muodon (yksi paikka sarakkeille).
+  - SyncWindow  omistaa hakuikkunan (täys- vai inkrementaalihaku, mistä alkaen).
+  - Wilma       hoitaa kirjautumisen ja tarjoaa get_json / get_soup -rajapinnan.
+  - SECTIONS    sitoo kunkin osion (parseri + taulu + rivimuunnokset) yhteen,
+                ja koko putki (haku, tallennus, luku, vienti) iteroi sitä.
+
 Asetukset .env-tiedostosta tai ympäristömuuttujista: WILMA_BASE, WILMA_USERNAME,
 WILMA_PASSWORD, WILMA_CHILDREN. Skripti ei koskaan tulosta salasanaa.
 
-Aja:   ./.venv/bin/python fetch_wilma.py
+Aja:   ./.venv/bin/python fetch_wilma.py          (inkrementaalinen)
+       ./.venv/bin/python fetch_wilma.py --full   (koko historia)
 """
 import os
 import re
@@ -35,6 +43,8 @@ from contextlib import closing
 import requests
 from bs4 import BeautifulSoup
 
+import schema
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.path.join(HERE, "wilma_data.db")
 EXPORT_DIR = os.path.join(HERE, "export")
@@ -44,29 +54,10 @@ EXPORT_DIR = os.path.join(HERE, "export")
 BASE = ""
 CHILDREN = []
 
-# --- Haun laajuus ------------------------------------------------------------
-# Tietokanta SÄILYY ajojen välissä: uudet ja muuttuneet rivit päivitetään
-# (upsert), vanhat säilyvät. Normaaliajo hakee vain lyhyen ikkunan tuoreimpia
-# viestejä/tiedotteita; täyshaku (--full tai WILMA_FULL_SYNC=1) hakee koko
-# saatavilla olevan historian kannan alkutäyttöä varten.
-FULL_SYNC = (os.environ.get("WILMA_FULL_SYNC", "0") != "0") or ("--full" in sys.argv)
-
-# Inkrementaalinen ikkuna viesteille (päivää taaksepäin). Pieni ikkuna pitää
-# Wilma-kuorman kevyenä; jo kannassa olevat viestit säilyvät.
-SYNC_DAYS = int(os.environ.get("WILMA_SYNC_DAYS", "3"))
-# Täyshaun aloituspäivä (tästä taaksepäin kaikki). Wilma palauttaa vain oikeasti
-# olemassa olevat viestit, joten liian varhainenkin päivä on turvallinen.
-FULL_START = os.environ.get("WILMA_FULL_START", "2010-01-01")
-
-MSG_START = os.environ.get("WILMA_MSG_START") or (
-    FULL_START if FULL_SYNC
-    else (dt.date.today() - dt.timedelta(days=SYNC_DAYS)).isoformat()
-)
+# Kuinka monta viestin/tiedotteen runkoa haetaan (0 = kaikki ikkunaan osuvat).
 MSG_LIMIT = int(os.environ.get("WILMA_MSG_LIMIT", "0"))
-
-# Montako tiedotetta per lapsi käydään läpi (0 = kaikki listatut). Rungot
-# haetaan vain uusille tiedotteille, joten kuorma pysyy pienenä.
-NEWS_LIMIT = 0 if FULL_SYNC else int(os.environ.get("WILMA_NEWS_LIMIT", "60"))
+# Montako tiedotetta per lapsi käydään läpi inkrementaaliajossa (0 = kaikki).
+NEWS_LIMIT = int(os.environ.get("WILMA_NEWS_LIMIT", "60"))
 
 # Oppiaineiden koodit -> selkonimet (lukujärjestystä varten)
 SUBJECTS = {
@@ -79,6 +70,54 @@ SUBJECTS = {
 }
 WEEKDAYS = ["Maanantai", "Tiistai", "Keskiviikko", "Torstai", "Perjantai",
             "Lauantai", "Sunnuntai"]
+
+
+# --------------------------------------------------------------------------- #
+#  Hakuikkuna: täys- vai inkrementaalihaku, ja mistä päivästä alkaen
+# --------------------------------------------------------------------------- #
+class SyncWindow:
+    """Omistaa haun laajuuden yhdessä paikassa.
+
+    Tietokanta säilyy ajojen välissä (upsert); normaaliajo hakee vain lyhyen
+    ikkunan tuoreimpia merkintöjä, täyshaku koko saatavilla olevan historian.
+    keep(timestamp) kertoo, kuuluuko aikaleimallinen merkintä ikkunaan.
+    """
+
+    def __init__(self, full, start):
+        self.full = full
+        self.start = start  # "YYYY-MM-DD"
+
+    def keep(self, timestamp):
+        # TimeStamp on muotoa "YYYY-MM-DD HH:MM", joten merkkijonovertailu riittää.
+        if self.full:
+            return True
+        return str(timestamp or "") >= self.start
+
+    @property
+    def mode_text(self):
+        return ("TÄYSHAKU (koko historia)" if self.full
+                else "inkrementaalinen (alkaen %s)" % self.start)
+
+    @classmethod
+    def from_env(cls, argv=None, env=None):
+        env = os.environ if env is None else env
+        argv = sys.argv if argv is None else argv
+        full = (env.get("WILMA_FULL_SYNC", "0") != "0") or ("--full" in argv)
+        sync_days = int(env.get("WILMA_SYNC_DAYS", "3"))
+        full_start = env.get("WILMA_FULL_START", "2010-01-01")
+        start = env.get("WILMA_MSG_START") or (
+            full_start if full
+            else (dt.date.today() - dt.timedelta(days=sync_days)).isoformat())
+        return cls(full, start)
+
+
+class FetchCtx:
+    """Haun ajonaikainen konteksti, joka annetaan osioiden parsereille."""
+
+    def __init__(self, window, known, tokens):
+        self.window = window
+        self.known = known      # {"messages": {childkey: set}, "news": {...}}
+        self.tokens = tokens
 
 
 # --------------------------------------------------------------------------- #
@@ -165,6 +204,9 @@ def _clean_teacher(s):
 #  Kirjautuminen + haku
 # --------------------------------------------------------------------------- #
 class Wilma:
+    """Kirjautunut istunto. Tarjoaa get_json / get_soup, jotka piilottavat
+    JSON-dekoodauksen, HTML-jäsennyksen ja kirjautumissivun tunnistuksen."""
+
     def __init__(self):
         self.s = requests.Session()
         self.s.headers.update({"User-Agent": "WilmaFetch/1.0 (local script)"})
@@ -201,31 +243,40 @@ class Wilma:
             raise ValueError("Wilma palautti kirjautumissivun.")
         return r.text
 
+    def get_json(self, role, path):
+        """Hae polku ja dekoodaa JSON. Nostaa ValueErrorin jos vastaus ei ole JSONia."""
+        raw = self.get(role, path)
+        try:
+            return json.loads(raw)
+        except ValueError:
+            raise ValueError("Wilma ei palauttanut JSONia: !%s%s" % (role, path))
+
+    def get_soup(self, role, path):
+        """Hae polku ja jäsennä HTML BeautifulSoupiksi."""
+        return soup_of(self.get(role, path))
+
 
 # --------------------------------------------------------------------------- #
 #  Osioiden jäsentäjät
 # --------------------------------------------------------------------------- #
-def parse_messages(w, child, known_ids=None):
+def parse_messages(w, child, window, known_ids=None):
     """Viestit JSON-rajapinnasta.
       lista : /messages/list                       -> {"Messages":[...]}
       runko : /messages/<id>?format=json           -> {"messages":[{ContentHtml}]}
     Palauttaa vain UUDET viestit (joita ei vielä ole kannassa); jo tallennetut
-    säilyvät eikä niiden runkoa haeta uudestaan. Hakuikkuna: MSG_START."""
+    säilyvät eikä niiden runkoa haeta uudestaan. Ikkunan rajaus: window.keep()."""
     known_ids = known_ids or set()
     out = []
     # Wilma ei enää tue startdate-parametria (sen kanssa vastaus on pelkkä
     # {"Status":200}), joten haetaan koko lista ja rajataan ikkuna asiakaspäässä.
-    raw = w.get(child["role"], "/messages/list")
-    payload = json.loads(raw)
+    payload = w.get_json(child["role"], "/messages/list")
     if not isinstance(payload, dict) or not isinstance(payload.get("Messages"), list):
         raise ValueError("Viestilista puuttuu Wilman vastauksesta.")
     msgs = payload["Messages"]
     if any(not isinstance(message, dict) for message in msgs):
         raise ValueError("Viestilistassa on virheellinen merkintä.")
-    # Inkrementaalisessa ajossa vain tuoreimmat. TimeStamp on muotoa
-    # "YYYY-MM-DD HH:MM", joten merkkijonovertailu MSG_STARTiin riittää.
-    if not FULL_SYNC:
-        msgs = [m for m in msgs if str(m.get("TimeStamp", "")) >= MSG_START]
+    # Inkrementaalisessa ajossa vain ikkunaan osuvat.
+    msgs = [m for m in msgs if window.keep(m.get("TimeStamp", ""))]
     # uusin ensin (TimeStamp-järjestys merkkijonona riittää)
     msgs.sort(key=lambda m: m.get("TimeStamp", ""), reverse=True)
     limit = len(msgs) if MSG_LIMIT <= 0 else MSG_LIMIT
@@ -243,7 +294,7 @@ def parse_messages(w, child, known_ids=None):
             "body": "",
         }
         if fetched < limit:
-            dj = json.loads(w.get(child["role"], "/messages/%s?format=json" % rec["id"]))
+            dj = w.get_json(child["role"], "/messages/%s?format=json" % rec["id"])
             messages = dj.get("messages") if isinstance(dj, dict) else None
             if not isinstance(messages, list) or not messages or not isinstance(messages[0], dict):
                 raise ValueError("Viesti puuttuu Wilman vastauksesta.")
@@ -271,12 +322,13 @@ def _parse_fi_date(s):
         return None
 
 
-def parse_news(w, child, known_ids=None):
+def parse_news(w, child, window, known_ids=None):
     """Tiedotteet: palauttaa vain UUDET tiedotteet (joita ei vielä ole kannassa).
     Jo tallennettujen runkoa ei haeta uudestaan. Otsikko + pvm + runko oikeasta
     artikkelilohkosta (ei sivupalkista), lajitellaan uusin ensin."""
     known_ids = known_ids or set()
-    soup = soup_of(w.get(child["role"], "/news"))
+    news_limit = 0 if window.full else NEWS_LIMIT
+    soup = w.get_soup(child["role"], "/news")
     seen = set()
     ids = []
     for a in soup.find_all("a", href=re.compile(r"/news/\d+")):
@@ -289,10 +341,10 @@ def parse_news(w, child, known_ids=None):
     for nid in ids:
         if nid in known_ids:
             continue  # jo kannassa — säilytetään, ei haeta uudestaan
-        if NEWS_LIMIT and len(out) >= NEWS_LIMIT:
+        if news_limit and len(out) >= news_limit:
             break
         rec = {"id": nid, "title": "", "date": "", "body": ""}
-        d = soup_of(w.get(child["role"], "/news/%s" % nid))
+        d = w.get_soup(child["role"], "/news/%s" % nid)
         main = d.find(id="main-content") or d.body
         if main is None:
             raise ValueError("Tiedotteen sisältö puuttuu Wilman vastauksesta.")
@@ -324,7 +376,7 @@ def parse_news(w, child, known_ids=None):
 def parse_exams(w, child):
     out = []
     # --- tulevat ---
-    soup = soup_of(w.get(child["role"], "/exams/calendar"))
+    soup = w.get_soup(child["role"], "/exams/calendar")
     for t in soup.select("table.table-grey"):
         cells = [clean(td.get_text(" ")) for td in t.find_all(["td", "th"])]
         cells = [c for c in cells if c]
@@ -341,7 +393,7 @@ def parse_exams(w, child):
         out.append({"status": "tuleva", "date": date, "subject": subject,
                     "teacher": teacher, "details": details, "grade": "", "verbal": ""})
     # --- menneet ---
-    soup = soup_of(w.get(child["role"], "/exams/calendar/past"))
+    soup = w.get_soup(child["role"], "/exams/calendar/past")
     table = soup.find("table", id="examtable")
     if table:
         headers = [clean(th.get_text(" ")) for th in table.select("thead th")]
@@ -374,7 +426,7 @@ def _after_label(cells, label):
 
 def parse_grades(w, child):
     out = []
-    soup = soup_of(w.get(child["role"], "/gradebook"))
+    soup = w.get_soup(child["role"], "/gradebook")
     table = soup.find("table", id="gradebook")
     if not table:
         return out
@@ -396,7 +448,7 @@ def parse_grades(w, child):
 
 
 def parse_attendance(w, child):
-    soup = soup_of(w.get(child["role"], "/attendance"))
+    soup = w.get_soup(child["role"], "/attendance")
     main = soup.find(id="main-content") or soup.body
     for sel in ("nav", "script", "style"):
         for n in main.select(sel):
@@ -473,39 +525,91 @@ def parse_schedule_ics(w, child, tokens):
 
 
 # --------------------------------------------------------------------------- #
-#  Tallennus: SQLite  (kanta SÄILYY ajojen välissä)
+#  Osiorekisteri: parseri + taulu + rivimuunnokset yhdessä paikassa
 # --------------------------------------------------------------------------- #
-# Kertyvät taulut (messages, news) upsertataan avaimella -> uudet lisätään,
-# muuttuneet päivittyvät, vanhat säilyvät. Nykytilataulut (exams, grades,
-# lessons, attendance) korvataan per lapsi joka ajolla (Wilma palauttaa ne aina
-# täysimääräisinä). Skeemaa muutettaessa SCHEMA_VERSION nostetaan: paikallinen
-# kanta rakennetaan silloin uusiksi (auktoritatiivinen historia on D1:ssä).
-SCHEMA_VERSION = 2
-
-SCHEMA_SQL = """
-CREATE TABLE children (key TEXT PRIMARY KEY, name TEXT, role TEXT, student TEXT);
-CREATE TABLE messages (child TEXT, msg_id TEXT, folder TEXT, date TEXT,
-                       sender TEXT, subject TEXT, body TEXT,
-                       PRIMARY KEY (child, msg_id));
-CREATE TABLE news (child TEXT, news_id TEXT, date TEXT, title TEXT, body TEXT,
-                   PRIMARY KEY (child, news_id));
-CREATE TABLE exams (child TEXT, status TEXT, date TEXT, subject TEXT,
-                    teacher TEXT, details TEXT, grade TEXT, verbal TEXT);
-CREATE TABLE grades (child TEXT, level INT, name TEXT, grade TEXT,
-                     grade_name TEXT, date TEXT);
-CREATE TABLE lessons (child TEXT, weekday TEXT, weekday_num INT, start TEXT,
-                      end TEXT, subject_code TEXT, subject TEXT, teacher TEXT,
-                      room TEXT, until TEXT, every_other_week INT);
-CREATE TABLE attendance (child TEXT PRIMARY KEY, text TEXT, marks_json TEXT);
-CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
-"""
-
-CURRENT_STATE_TABLES = ("exams", "grades", "lessons")
+# Uusi osio lisätään hakuun, tallennukseen, lukuun ja vientiin lisäämällä yksi
+# Section tähän listaan (Markdown-näkymä write_markdown on oma, tahallaan
+# epäsäännöllinen moduulinsa, eikä kuulu rekisteriin).
+class Section:
+    def __init__(self, key, table, label, parse, to_row, from_row,
+                 many=True, order=None, empty=None):
+        self.key = key          # avain by_child-dictissä (ja Markdownissa)
+        self.table = table      # schema-taulun nimi
+        self.label = label      # tulostusnimi lokiin
+        self.parse = parse      # (w, child, ctx) -> tietueet (lista; dict jos many=False)
+        self.to_row = to_row    # (child_key, record) -> {sarake: arvo}
+        self.from_row = from_row  # ({sarake: arvo}) -> record
+        self.many = many
+        self.order = order
+        self.empty = empty      # oletus kun many=False eikä rivejä ole
 
 
+SECTIONS = [
+    Section(
+        "messages", "messages", "viestejä",
+        parse=lambda w, ch, ctx: parse_messages(
+            w, ch, ctx.window, ctx.known["messages"].get(ch["key"])),
+        to_row=lambda k, m: {"child": k, "msg_id": m["id"], "folder": m["folder"],
+                             "date": m["date"], "sender": m["sender"],
+                             "subject": m["subject"], "body": m["body"]},
+        from_row=lambda r: {"id": r["msg_id"], "folder": r["folder"], "date": r["date"],
+                            "sender": r["sender"], "subject": r["subject"], "body": r["body"]},
+        order="date DESC"),
+    Section(
+        "news", "news", "tiedotteita",
+        parse=lambda w, ch, ctx: parse_news(
+            w, ch, ctx.window, ctx.known["news"].get(ch["key"])),
+        to_row=lambda k, n: {"child": k, "news_id": n["id"], "date": n["date"],
+                             "title": n["title"], "body": n["body"]},
+        from_row=lambda r: {"id": r["news_id"], "date": r["date"],
+                            "title": r["title"], "body": r["body"]},
+        order="date DESC"),
+    Section(
+        "exams", "exams", "kokeita",
+        parse=lambda w, ch, ctx: parse_exams(w, ch),
+        to_row=lambda k, e: dict(e, child=k),
+        from_row=lambda r: {x: r[x] for x in
+                            ("status", "date", "subject", "teacher", "details", "grade", "verbal")}),
+    Section(
+        "grades", "grades", "arvosanoja",
+        parse=lambda w, ch, ctx: parse_grades(w, ch),
+        to_row=lambda k, g: dict(g, child=k),
+        from_row=lambda r: {x: r[x] for x in
+                            ("level", "name", "grade", "grade_name", "date")}),
+    Section(
+        "lessons", "lessons", "tunteja",
+        parse=lambda w, ch, ctx: parse_schedule_ics(w, ch, ctx.tokens),
+        to_row=lambda k, l: {"child": k, "weekday": l["weekday"],
+                             "weekday_num": l["weekday_num"], "start": l["start"],
+                             "end": l["end"], "subject_code": l["subject_code"],
+                             "subject": l["subject"], "teacher": l["teacher"],
+                             "room": l["room"], "until": l["until"],
+                             "every_other_week": 1 if l["every_other_week"] else 0},
+        from_row=lambda r: {"weekday": r["weekday"], "weekday_num": r["weekday_num"],
+                            "start": r["start"], "end": r["end"],
+                            "subject_code": r["subject_code"], "subject": r["subject"],
+                            "teacher": r["teacher"], "room": r["room"],
+                            "until": r["until"], "every_other_week": bool(r["every_other_week"])},
+        order="weekday_num,start"),
+    Section(
+        "attendance", "attendance", "merkintöjä",
+        many=False, empty={"text": "", "marks": []},
+        parse=lambda w, ch, ctx: parse_attendance(w, ch),
+        to_row=lambda k, a: {"child": k, "text": a["text"],
+                             "marks_json": json.dumps(a["marks"], ensure_ascii=False)},
+        from_row=lambda r: {"text": r["text"], "marks": json.loads(r["marks_json"] or "[]")}),
+]
+
+# Osiot, joille luetaan jo tallennetut id:t (inkrementaaliset, kertyvät).
+INCREMENTAL = {"messages": "msg_id", "news": "news_id"}
+
+
+# --------------------------------------------------------------------------- #
+#  Tallennus: SQLite  (kanta SÄILYY ajojen välissä; skeema schema.py:ssä)
+# --------------------------------------------------------------------------- #
 def ensure_schema(con):
     """Luo taulut jos puuttuvat. Jos skeemaversio on vanha/puuttuu, rakennetaan
-    kanta uusiksi (kertaluonteisesti)."""
+    kanta uusiksi (kertaluonteisesti). Taulut tulevat schema.py:stä."""
     c = con.cursor()
     ver = None
     try:
@@ -513,63 +617,46 @@ def ensure_schema(con):
         ver = int(row[0]) if row and str(row[0]).isdigit() else None
     except sqlite3.Error:
         ver = None
-    if ver != SCHEMA_VERSION:
-        for t in ("children", "messages", "news", "exams", "grades",
-                  "lessons", "attendance", "meta"):
-            c.execute("DROP TABLE IF EXISTS %s" % t)
-        c.executescript(SCHEMA_SQL)
-        c.execute("INSERT INTO meta (key, value) VALUES ('schema_version', ?)",
-                  (str(SCHEMA_VERSION),))
+    if ver != schema.SCHEMA_VERSION:
+        for name in schema.INSERT_ORDER:
+            c.execute("DROP TABLE IF EXISTS %s" % name)
+        c.executescript(schema.create_sql())
+        c.execute(schema.TABLE["meta"].insert_sql(),
+                  schema.TABLE["meta"].row({"key": "schema_version",
+                                            "value": str(schema.SCHEMA_VERSION)}))
         con.commit()
 
 
 def read_known_ids(con):
-    """Palauta per lapsi jo tallennetut viesti- ja tiedote-id:t (säilytettävät)."""
-    known = {"messages": {}, "news": {}}
-    for ch in CHILDREN:
-        known["messages"][ch["key"]] = {
-            r[0] for r in con.execute(
-                "SELECT msg_id FROM messages WHERE child=?", (ch["key"],))}
-        known["news"][ch["key"]] = {
-            r[0] for r in con.execute(
-                "SELECT news_id FROM news WHERE child=?", (ch["key"],))}
+    """Palauta per lapsi jo tallennetut id:t inkrementaalisille osioille."""
+    known = {}
+    for key, idcol in INCREMENTAL.items():
+        known[key] = {}
+        for ch in CHILDREN:
+            known[key][ch["key"]] = {
+                r[0] for r in con.execute(
+                    "SELECT %s FROM %s WHERE child=?" % (idcol, key), (ch["key"],))}
     return known
 
 
 def save_db(con, data):
     c = con.cursor()
+    tbl = schema.TABLE
     for ch in data["children"]:
-        c.execute("INSERT OR REPLACE INTO children VALUES (?,?,?,?)",
-                  (ch["key"], ch["name"], ch["role"], ch["student"]))
+        c.execute(tbl["children"].insert_sql(), tbl["children"].row(ch))
     for key, d in data["by_child"].items():
-        # Nykytilataulut: korvaa tämän lapsen rivit tuoreilla.
-        for tbl in CURRENT_STATE_TABLES:
-            c.execute("DELETE FROM %s WHERE child=?" % tbl, (key,))
-        c.execute("DELETE FROM attendance WHERE child=?", (key,))
-        # Kertyvät taulut: upsert (vain uudet rivit tulevat parserilta).
-        for m in d["messages"]:
-            c.execute("INSERT OR REPLACE INTO messages VALUES (?,?,?,?,?,?,?)",
-                      (key, m["id"], m["folder"], m["date"], m["sender"],
-                       m["subject"], m["body"]))
-        for n in d["news"]:
-            c.execute("INSERT OR REPLACE INTO news VALUES (?,?,?,?,?)",
-                      (key, n["id"], n["date"], n["title"], n["body"]))
-        for e in d["exams"]:
-            c.execute("INSERT INTO exams VALUES (?,?,?,?,?,?,?,?)",
-                      (key, e["status"], e["date"], e["subject"], e["teacher"],
-                       e["details"], e["grade"], e["verbal"]))
-        for g in d["grades"]:
-            c.execute("INSERT INTO grades VALUES (?,?,?,?,?,?)",
-                      (key, g["level"], g["name"], g["grade"], g["grade_name"], g["date"]))
-        for l in d["lessons"]:
-            c.execute("INSERT INTO lessons VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                      (key, l["weekday"], l["weekday_num"], l["start"], l["end"],
-                       l["subject_code"], l["subject"], l["teacher"], l["room"],
-                       l["until"], 1 if l["every_other_week"] else 0))
-        a = d["attendance"]
-        c.execute("INSERT OR REPLACE INTO attendance VALUES (?,?,?)",
-                  (key, a["text"], json.dumps(a["marks"], ensure_ascii=False)))
-    c.execute("INSERT OR REPLACE INTO meta VALUES (?,?)", ("last_run", data["fetched_at"]))
+        # Nykytilaosiot (replace): tyhjennä tämän lapsen rivit ensin.
+        for s in SECTIONS:
+            if tbl[s.table].mode == "replace":
+                c.execute("DELETE FROM %s WHERE child=?" % s.table, (key,))
+        # Kirjoita kunkin osion tuoreet rivit (kertyvät osiot upsertataan).
+        for s in SECTIONS:
+            t = tbl[s.table]
+            records = d[s.key] if s.many else [d[s.key]]
+            for rec in records:
+                c.execute(t.insert_sql(), t.row(s.to_row(key, rec)))
+    c.execute(tbl["meta"].insert_sql(),
+              tbl["meta"].row({"key": "last_run", "value": data["fetched_at"]}))
 
 
 def write_db(path, data):
@@ -583,44 +670,20 @@ def write_db(path, data):
 
 def load_all(con):
     """Lue koko kannan sisältö (kaikki kertynyt data) vientejä varten."""
-    children = [{"key": r[0], "name": r[1], "role": r[2], "student": r[3]}
-                for r in con.execute(
-                    "SELECT key,name,role,student FROM children ORDER BY key")]
+    tbl = schema.TABLE
+    children = [dict(zip(tbl["children"].columns, r))
+                for r in con.execute(tbl["children"].select_sql(order="key"))]
     by_child = {}
     for ch in children:
         k = ch["key"]
-        msgs = [{"id": r[0], "folder": r[1], "date": r[2], "sender": r[3],
-                 "subject": r[4], "body": r[5]}
-                for r in con.execute(
-                    "SELECT msg_id,folder,date,sender,subject,body FROM messages "
-                    "WHERE child=? ORDER BY date DESC", (k,))]
-        news = [{"id": r[0], "date": r[1], "title": r[2], "body": r[3]}
-                for r in con.execute(
-                    "SELECT news_id,date,title,body FROM news "
-                    "WHERE child=? ORDER BY date DESC", (k,))]
-        exams = [{"status": r[0], "date": r[1], "subject": r[2], "teacher": r[3],
-                  "details": r[4], "grade": r[5], "verbal": r[6]}
-                 for r in con.execute(
-                    "SELECT status,date,subject,teacher,details,grade,verbal "
-                    "FROM exams WHERE child=?", (k,))]
-        grades = [{"level": r[0], "name": r[1], "grade": r[2],
-                   "grade_name": r[3], "date": r[4]}
-                  for r in con.execute(
-                    "SELECT level,name,grade,grade_name,date FROM grades "
-                    "WHERE child=?", (k,))]
-        lessons = [{"weekday": r[0], "weekday_num": r[1], "start": r[2], "end": r[3],
-                    "subject_code": r[4], "subject": r[5], "teacher": r[6],
-                    "room": r[7], "until": r[8], "every_other_week": bool(r[9])}
-                   for r in con.execute(
-                    "SELECT weekday,weekday_num,start,end,subject_code,subject,"
-                    "teacher,room,until,every_other_week FROM lessons "
-                    "WHERE child=? ORDER BY weekday_num,start", (k,))]
-        arow = con.execute(
-            "SELECT text,marks_json FROM attendance WHERE child=?", (k,)).fetchone()
-        attendance = ({"text": arow[0], "marks": json.loads(arow[1] or "[]")}
-                      if arow else {"text": "", "marks": []})
-        by_child[k] = {"messages": msgs, "news": news, "exams": exams,
-                       "grades": grades, "lessons": lessons, "attendance": attendance}
+        d = {}
+        for s in SECTIONS:
+            t = tbl[s.table]
+            rows = con.execute(
+                t.select_sql(where="child=?", order=s.order), (k,)).fetchall()
+            records = [s.from_row(dict(zip(t.columns, r))) for r in rows]
+            d[s.key] = records if s.many else (records[0] if records else s.empty)
+        by_child[k] = d
     return children, by_child
 
 
@@ -754,6 +817,7 @@ def write_markdown(child, d, fetched_at):
 def main():
     global BASE, CHILDREN
     BASE, CHILDREN, user, pw = load_config()
+    window = SyncWindow.from_env()
     tokens = {}
     tp = os.path.join(HERE, "lukujarjestykset.json")
     if os.path.exists(tp):
@@ -768,31 +832,23 @@ def main():
     w = Wilma()
     print("Kirjaudutaan Wilmaan...")
     w.login(user, pw)
-    mode = "TÄYSHAKU (koko historia)" if FULL_SYNC else "inkrementaalinen (%d vrk)" % SYNC_DAYS
-    print("Kirjautuminen onnistui. Tila: %s\n" % mode)
+    print("Kirjautuminen onnistui. Tila: %s\n" % window.mode_text)
 
+    ctx = FetchCtx(window, known, tokens)
     fetched_at = dt.datetime.now().strftime("%Y-%m-%d %H:%M")
     data = {"fetched_at": fetched_at, "children": CHILDREN, "by_child": {}}
 
     for ch in CHILDREN:
         print("Haetaan: %s" % ch["name"])
         d = {}
-        print("  - viestit")
-        d["messages"] = parse_messages(w, ch, known["messages"].get(ch["key"]))
-        print("  - tiedotteet")
-        d["news"] = parse_news(w, ch, known["news"].get(ch["key"]))
-        print("  - kokeet")
-        d["exams"] = parse_exams(w, ch)
-        print("  - suoritukset")
-        d["grades"] = parse_grades(w, ch)
-        print("  - tuntimerkinnät")
-        d["attendance"] = parse_attendance(w, ch)
-        print("  - lukujärjestys")
-        d["lessons"] = parse_schedule_ics(w, ch, tokens)
+        for s in SECTIONS:
+            print("  - %s" % s.key)
+            d[s.key] = s.parse(w, ch, ctx)
         data["by_child"][ch["key"]] = d
-        print("    uusia viestejä=%d uusia tiedotteita=%d kokeita=%d arvosanoja=%d tunteja=%d"
-              % (len(d["messages"]), len(d["news"]), len(d["exams"]),
-                 len(d["grades"]), len(d["lessons"])))
+        counts = " ".join(
+            "%s=%d" % (s.label, (len(d[s.key]) if s.many else (1 if d[s.key] else 0)))
+            for s in SECTIONS)
+        print("    " + counts)
 
     # Tallennus (upsert yhtenä transaktiona; kanta säilyy, virheessä ei muuteta).
     os.makedirs(EXPORT_DIR, exist_ok=True)

@@ -24,6 +24,8 @@ import sqlite3
 
 import requests
 
+import schema
+
 ACCOUNT = os.environ.get("CLOUDFLARE_ACCOUNT_ID")
 TOKEN = os.environ.get("CLOUDFLARE_API_TOKEN")
 DB_ID = os.environ.get("D1_DATABASE_ID")
@@ -38,33 +40,16 @@ API = ("https://api.cloudflare.com/client/v4/accounts/%s/d1/database/%s/query"
        % (ACCOUNT, DB_ID))
 HEADERS = {"Authorization": "Bearer %s" % TOKEN, "Content-Type": "application/json"}
 
-SCHEMA_VERSION = 2
+# Skeema ja taulujen päivitystapa tulevat schema.py:stä (yksi omistaja).
+SCHEMA_VERSION = schema.SCHEMA_VERSION
 
-# Avaimellinen skeema (sama sarakejärjestys kuin paikallisessa kannassa).
-KEYED_SCHEMA = """
-DROP TABLE IF EXISTS children;
-DROP TABLE IF EXISTS messages;
-DROP TABLE IF EXISTS news;
-DROP TABLE IF EXISTS exams;
-DROP TABLE IF EXISTS grades;
-DROP TABLE IF EXISTS lessons;
-DROP TABLE IF EXISTS attendance;
-DROP TABLE IF EXISTS meta;
-CREATE TABLE children (key TEXT PRIMARY KEY, name TEXT, role TEXT, student TEXT);
-CREATE TABLE messages (child TEXT, msg_id TEXT, folder TEXT, date TEXT, sender TEXT, subject TEXT, body TEXT, PRIMARY KEY (child, msg_id));
-CREATE TABLE news (child TEXT, news_id TEXT, date TEXT, title TEXT, body TEXT, PRIMARY KEY (child, news_id));
-CREATE TABLE exams (child TEXT, status TEXT, date TEXT, subject TEXT, teacher TEXT, details TEXT, grade TEXT, verbal TEXT);
-CREATE TABLE grades (child TEXT, level INT, name TEXT, grade TEXT, grade_name TEXT, date TEXT);
-CREATE TABLE lessons (child TEXT, weekday TEXT, weekday_num INT, start TEXT, end TEXT, subject_code TEXT, subject TEXT, teacher TEXT, room TEXT, until TEXT, every_other_week INT);
-CREATE TABLE attendance (child TEXT PRIMARY KEY, text TEXT, marks_json TEXT);
-CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
-"""
+# Avaimellinen skeema (DROP + CREATE), johdettu schema.py:stä.
+KEYED_SCHEMA = schema.drop_create_sql()
 
 # Kertyvät (upsert) vs. korvattavat (tyhjennä + kirjoita) taulut.
-UPSERT_TABLES = {"messages", "news", "meta"}
-REPLACE_TABLES = ["children", "exams", "grades", "lessons", "attendance"]
-INSERT_ORDER = ["children", "messages", "news", "exams", "grades",
-                "lessons", "attendance", "meta"]
+UPSERT_TABLES = schema.UPSERT_TABLES
+REPLACE_TABLES = schema.REPLACE_TABLES
+INSERT_ORDER = schema.INSERT_ORDER
 
 
 def d1(sql, params=None, allow_error=False):
@@ -98,8 +83,9 @@ def ensure_d1_schema():
 
 
 def insert_table(con, table, upsert=False):
-    cur = con.execute("SELECT * FROM %s" % table)
-    cols = [d[0] for d in cur.description]
+    # Sarakkeet ja järjestys schema.py:stä — ei riippuvuutta SELECT *:n järjestyksestä.
+    cols = schema.TABLE[table].columns
+    cur = con.execute("SELECT %s FROM %s" % (",".join(cols), table))
     rows = cur.fetchall()
     if not rows:
         return 0
