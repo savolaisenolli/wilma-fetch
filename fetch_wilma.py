@@ -28,6 +28,7 @@ import re
 import sys
 import json
 import sqlite3
+import traceback
 import datetime as dt
 from contextlib import closing
 
@@ -206,20 +207,26 @@ class Wilma:
 # --------------------------------------------------------------------------- #
 def parse_messages(w, child, known_ids=None):
     """Viestit JSON-rajapinnasta.
-      lista : /messages/list?startdate=YYYY-MM-DD  -> {"Messages":[...]}
+      lista : /messages/list                       -> {"Messages":[...]}
       runko : /messages/<id>?format=json           -> {"messages":[{ContentHtml}]}
     Palauttaa vain UUDET viestit (joita ei vielä ole kannassa); jo tallennetut
     säilyvät eikä niiden runkoa haeta uudestaan. Hakuikkuna: MSG_START."""
     known_ids = known_ids or set()
     out = []
-    raw = w.get(child["role"], "/messages/list?startdate=%s" % MSG_START)
+    # Wilma ei enää tue startdate-parametria (sen kanssa vastaus on pelkkä
+    # {"Status":200}), joten haetaan koko lista ja rajataan ikkuna asiakaspäässä.
+    raw = w.get(child["role"], "/messages/list")
     payload = json.loads(raw)
     if not isinstance(payload, dict) or not isinstance(payload.get("Messages"), list):
         raise ValueError("Viestilista puuttuu Wilman vastauksesta.")
     msgs = payload["Messages"]
     if any(not isinstance(message, dict) for message in msgs):
         raise ValueError("Viestilistassa on virheellinen merkintä.")
-    # uusin ensin (TimeStamp on ISO-muotoinen, joten merkkijonolajittelu riittää)
+    # Inkrementaalisessa ajossa vain tuoreimmat. TimeStamp on muotoa
+    # "YYYY-MM-DD HH:MM", joten merkkijonovertailu MSG_STARTiin riittää.
+    if not FULL_SYNC:
+        msgs = [m for m in msgs if str(m.get("TimeStamp", "")) >= MSG_START]
+    # uusin ensin (TimeStamp-järjestys merkkijonona riittää)
     msgs.sort(key=lambda m: m.get("TimeStamp", ""), reverse=True)
     limit = len(msgs) if MSG_LIMIT <= 0 else MSG_LIMIT
     fetched = 0
@@ -810,5 +817,8 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (requests.RequestException, ValueError, sqlite3.Error):
-        sys.exit("Wilma-haku tai tallennus epäonnistui. Tarkista yhteys ja asetukset.")
+    except (requests.RequestException, ValueError, sqlite3.Error) as e:
+        # Näytä todellinen syy lokiin (traceback), mutta poistu siististi.
+        traceback.print_exc()
+        sys.exit("Wilma-haku tai tallennus epäonnistui (%s: %s)."
+                 % (type(e).__name__, e))
